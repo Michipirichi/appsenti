@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 
@@ -170,9 +171,14 @@ int amplitudSonido() {
 
 // Función encargada del envío HTTP POST a Google Apps Script
 void enviarAGoogleSheets(int luz, int sonido, int personas) {
-  HTTPClient http;
+  // Conexión segura a Google. Las versiones nuevas del soporte ESP32 (3.x) exigen indicar cómo
+  // tratar el certificado; sin esto el envío falla con "connection refused".
+  WiFiClientSecure cliente;
+  cliente.setInsecure();   // no se verifica el certificado de Google (suficiente para esta demostración)
 
-  http.begin(serverUrl);
+  HTTPClient http;
+  http.setTimeout(15000);
+  http.begin(cliente, serverUrl);
   http.addHeader("Content-Type", "application/json");
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
@@ -200,7 +206,8 @@ void enviarAGoogleSheets(int luz, int sonido, int personas) {
   } else if (httpCode > 0) {
     Serial.printf("El servidor respondió con código %d\n", httpCode);
   } else {
-    Serial.printf("Error al enviar a Google Sheets: %s\n", http.errorToString(httpCode).c_str());
+    Serial.printf("Error al enviar a Google Sheets (codigo %d): %s\n", httpCode, http.errorToString(httpCode).c_str());
+    Serial.println("Revisa que el celular tenga internet (datos moviles) y que la URL del script sea correcta.");
   }
 
   http.end();
