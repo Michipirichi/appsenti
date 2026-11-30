@@ -1,0 +1,1247 @@
+const HOJA = "";            // vacío = usa la primera pestaña (las citas). O escribe el nombre exacto
+const ID_HOJA = "";         // vacío = hoja a la que está vinculado el script
+const HOJA_ESPECIALIDADES = "Especialidades";  // pestaña con los cupos por día
+const HOJA_PACIENTES = "Pacientes";            // pestaña con los pacientes registrados
+const HOJA_MESON = "Meson";                    // pestaña con los turnos de mesón (sin cita)
+const TOKEN = "1234";              // clave de la app de llegada e index
+const TOKEN_PERSONAL = "5678";     // clave del personal (panel.html)
+const ESTADO_AGENDADA = "Agendada"; // estado con que entra una cita nueva
+const ESTADO_ESPERA = "En espera";
+const ESTADO_LLAMADO = "Llamado";
+const ESTADO_ATENDIDO = "Atendido";
+const EXIGIR_FECHA_HOY = false;   // ponlo en true al terminar de probar
+const GUARDAR_HISTORIAL = true;   // true = copia las citas pasadas a la pestaña "Historial" antes de borrarlas
+const HOJA_HISTORIAL = "Historial";
+const DIAS_ADELANTE = 14;         // se puede agendar desde mañana hasta 14 días después
+const ZONA = "America/Santiago";
+const VERSION = "v9 - ficha con datos de salud opcionales";   // cámbiala cuando modifiques el script
+const HOJA_SENSORES = "Sensores";   // Zona | Luz | Sonido | Personas | Actualizado | Origen
+const HOJA_UMBRALES = "Umbrales";   // (opcional) Factor | MedioDesde | AltoDesde | Invertir
+const TOKEN_SENSORES = "9012";      // clave del circuito y del simulador
+const SENSORES_VENCIDO_SEG = 180;   // sin lecturas hace más de 3 minutos = "sin datos recientes"
+const ZONA_SALA = "Sala de espera";
+// Límites PROVISORIOS (se ajustan con lecturas reales, o en la pestaña Umbrales)
+const UMBRALES_POR_DEFECTO = {
+  luz:      { medio: 1200, alto: 2800, invertir: false, max: 4095 },
+  sonido:   { medio: 400,  alto: 1200, invertir: false, max: 4095 },
+  personas: { medio: 4,    alto: 7,    invertir: false, max: null }
+};
+
+// Hoja de citas
+const H_RUT = ["Rut"];
+const H_FECHA = ["fechaCita", "Fecha de cita", "Fecha_de_cita"];
+const H_ESTADO = ["Estado"];
+const H_TURNO = ["Turno"];
+const H_NOMBRE = ["Nombre", "Nombre completo", "Paciente"];   // opcional
+const H_CENTRO = ["Centro", "Centro de salud"];               // opcional
+const H_ESPECIALIDAD = ["Especialidad", "Motivo"];            // opcional (obligatoria para agendar)
+
+// Pestaña Meson
+const HM_FECHA = ["Fecha", "fechaCita"];
+const HM_RUT = ["Rut", "Run"];
+const HM_NOMBRE = ["Nombre", "Nombre completo"];   // opcional
+const HM_TURNO = ["Turno"];
+const HM_ESTADO = ["Estado"];
+
+// Pestaña Pacientes
+const HP_RUT = ["Rut", "Run"];
+const HP_NOMBRE = ["Nombre", "Nombre completo"];
+const HP_CONDICION = ["Condicion", "Condición"];
+const HP_PREFERENCIAS = ["Preferencias", "Preferencias sensoriales"];
+const HP_CONTACTO = ["ContactoNombre", "Contacto", "Nombre del contacto"];
+const HP_PARENTESCO = ["Parentesco"];
+const HP_TELEFONO = ["Telefono", "Teléfono"];   // teléfono del contacto de emergencia
+const HP_TELPACIENTE = ["TelefonoPaciente", "Telefono paciente", "Celular"];   // teléfono del propio paciente
+const HP_ENFERMEDADES = ["Enfermedades", "Enfermedades preexistentes"];
+const HP_MEDICAMENTOS = ["Medicamentos"];
+
+function doPost(e) {
+  let data;
+  try {
+    data = JSON.parse(e.postData.contents);
+
+    // Solo lectura: no necesitan bloqueo
+    if (data.accion === "estado") return consultarEstado(data);
+    if (data.accion === "agenda") return consultarAgenda(data);
+    if (data.accion === "login") return iniciarSesion(data);
+    if (data.accion === "citas") return consultarCitas(data);
+    if (data.accion === "sensores") return consultarSensores(data);
+    if (data.accion === "sos_lista") return listarSos(data);
+  } catch (error) {
+    return respuesta({ status: "error", message: String(error) });
+  }
+
+  // Acciones que escriben en la hoja: una a la vez
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+
+    if (data.accion === "siguiente") return data.tipo === "meson" ? llamarSiguienteMeson(data) : llamarSiguiente(data);
+    if (data.accion === "meson") return tomarTurnoMeson(data);
+    if (data.accion === "agendar") return agendarCita(data);
+    if (data.accion === "registrar") return registrarPaciente(data);
+    if (data.accion === "perfil") return actualizarPerfil(data);
+    if (data.accion === "lectura") return registrarLectura(data);
+    if (data.accion === "sos") return crearSos(data);
+    if (data.accion === "sos_atender") return atenderSos(data);
+
+    // Si llega una acción que este script no conoce, avisa en vez de registrar una llegada
+    if (data.accion) return respuesta({ status: "error", message: "Acción desconocida: " + data.accion });
+
+    // Registro de llegada
+    if (data.token !== TOKEN) {
+      return respuesta({ status: "error", message: "No autorizado" });
+    }
+
+    const rut = normalizarRut(data.rut);
+    if (!rut) return respuesta({ status: "error", message: "RUT vacío" });
+
+    const sheet = abrirHoja();
+    const datos = sheet.getDataRange().getValues();
+    const c = columnas(datos[0]);
+    const hoy = Utilities.formatDate(new Date(), ZONA, "dd-MM-yyyy");
+
+    const i = buscarFila(datos, c, rut);
+    if (i === -1) return respuesta({ status: "not_found", message: "RUT no registrado" });
+
+    const fila = i + 1;
+    const fechaCita = normalizarFecha(datos[i][c.fecha]);
+    const estadoFila = datos[i][c.estado];
+
+    if (EXIGIR_FECHA_HOY && fechaCita !== hoy) {
+      return respuesta({ status: "not_today", message: "La cita no es para hoy" });
+    }
+
+    if (estadoFila === ESTADO_ATENDIDO) {
+      return respuesta({ status: "done", message: "Ya fuiste atendido" });
+    }
+
+    const turnoActual = datos[i][c.turno];
+    if ((estadoFila === ESTADO_ESPERA || estadoFila === ESTADO_LLAMADO) && turnoActual) {
+      return respuesta({ status: "already", turno: turnoActual });
+    }
+
+    // Un solo número por día, compartido por todas las especialidades
+    let max = 0;
+    for (let j = 1; j < datos.length; j++) {
+      if (normalizarFecha(datos[j][c.fecha]) === fechaCita) {
+        const t = Number(datos[j][c.turno]);
+        if (t > max) max = t;
+      }
+    }
+    const turno = max + 1;
+
+    sheet.getRange(fila, c.estado + 1).setValue(ESTADO_ESPERA);
+    sheet.getRange(fila, c.turno + 1).setValue(turno);
+    return respuesta({ status: "success", turno: turno });
+
+  } catch (error) {
+    return respuesta({ status: "error", message: String(error) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ---------- PACIENTES (registro e inicio de sesión) ----------
+
+// Busca un paciente por RUN y devuelve sus datos (lo usa index.html al ingresar)
+function iniciarSesion(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+  const rut = normalizarRut(data.rut);
+  if (!rut) return respuesta({ status: "error", message: "RUN vacío" });
+
+  const p = abrirPacientes();
+  const i = buscarPaciente(p, rut);
+  if (i === -1) return respuesta({ status: "not_found" });
+  return respuesta({ status: "success", paciente: leerPaciente(p, i) });
+}
+
+// Crea un paciente nuevo (lo usa index.html en "Registrarse").
+// Obligatorios: RUN, nombre y teléfono del paciente. Todo lo demás (salud y contacto de emergencia) es opcional.
+function registrarPaciente(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+  const rutTexto = String(data.rut || "").trim();
+  const rut = normalizarRut(rutTexto);
+  if (!rut) return respuesta({ status: "error", message: "RUN vacío" });
+  const nombre = limitar(data.nombre, 120);
+  if (!nombre) return respuesta({ status: "error", message: "Falta el nombre" });
+
+  const telPac = String(data.telefonoPaciente || "").trim();
+  if (!telPac) return respuesta({ status: "missing_phone", message: "El teléfono del paciente es obligatorio" });
+  const telCon = String(data.telefono || "").trim();
+  if (!telefonoValido(telPac) || (telCon && !telefonoValido(telCon))) {
+    return respuesta({ status: "invalid_phone", message: "Revisa el formato del teléfono" });
+  }
+
+  const p = abrirPacientes();
+  if (buscarPaciente(p, rut) !== -1) {
+    return respuesta({ status: "exists", message: "Este RUN ya está registrado" });
+  }
+  avisarColumnasFaltantes(p, data);
+
+  const v = {
+    condicion: limitar(data.condicion, 200), preferencias: limitar(data.preferencias, 300),
+    enfermedades: limitar(data.enfermedades, 500), medicamentos: limitar(data.medicamentos, 500),
+    contactoNombre: limitar(data.contactoNombre, 120), parentesco: limitar(data.parentesco, 60)
+  };
+
+  const fila = new Array(p.datos[0].length).fill("");
+  fila[p.c.rut] = comoTexto(rutTexto);
+  fila[p.c.nombre] = comoTexto(nombre);
+  fila[p.c.condicion] = comoTexto(v.condicion);
+  fila[p.c.preferencias] = comoTexto(v.preferencias);
+  fila[p.c.contacto] = comoTexto(v.contactoNombre);
+  fila[p.c.parentesco] = comoTexto(v.parentesco);
+  fila[p.c.telefono] = comoTexto(telCon);
+  fila[p.c.telPaciente] = comoTexto(telPac);
+  if (p.c.enfermedades !== -1) fila[p.c.enfermedades] = comoTexto(v.enfermedades);
+  if (p.c.medicamentos !== -1) fila[p.c.medicamentos] = comoTexto(v.medicamentos);
+  p.sheet.appendRow(fila);
+
+  return respuesta({
+    status: "success",
+    paciente: {
+      run: rutTexto, nombre: nombre, condicion: v.condicion, preferencias: v.preferencias,
+      enfermedades: v.enfermedades, medicamentos: v.medicamentos,
+      contactoNombre: v.contactoNombre, parentesco: v.parentesco, telefono: telCon, telefonoPaciente: telPac
+    }
+  });
+}
+
+// Si el paciente envía un dato que la hoja no tiene dónde guardar, se avisa en vez de perderlo en silencio
+function avisarColumnasFaltantes(p, data) {
+  if (p.c.telPaciente === -1) throw new Error('Falta la columna "TelefonoPaciente" en la pestaña ' + HOJA_PACIENTES);
+  if (String(data.enfermedades || "").trim() && p.c.enfermedades === -1) {
+    throw new Error('Falta la columna "Enfermedades" en la pestaña ' + HOJA_PACIENTES);
+  }
+  if (String(data.medicamentos || "").trim() && p.c.medicamentos === -1) {
+    throw new Error('Falta la columna "Medicamentos" en la pestaña ' + HOJA_PACIENTES);
+  }
+}
+
+// Recorta un texto libre a un largo máximo
+function limitar(v, max) {
+  return String(v == null ? "" : v).trim().slice(0, max || 500);
+}
+
+function abrirPacientes() {
+  const sheet = abrirLibro().getSheetByName(HOJA_PACIENTES);
+  if (!sheet) throw new Error('Falta la pestaña "' + HOJA_PACIENTES + '"');
+  const datos = sheet.getDataRange().getValues();
+  const limpios = datos[0].map(limpiar);
+  const col = (opciones) => {
+    for (const nombre of opciones) {
+      const i = limpios.indexOf(limpiar(nombre));
+      if (i !== -1) return i;
+    }
+    throw new Error('Falta la columna "' + opciones[0] + '" en la pestaña ' + HOJA_PACIENTES);
+  };
+  const colOpcional = (opciones) => {
+    for (const nombre of opciones) {
+      const i = limpios.indexOf(limpiar(nombre));
+      if (i !== -1) return i;
+    }
+    return -1;
+  };
+  const c = {
+    rut: col(HP_RUT),
+    nombre: col(HP_NOMBRE),
+    condicion: col(HP_CONDICION),
+    preferencias: col(HP_PREFERENCIAS),
+    contacto: col(HP_CONTACTO),
+    parentesco: col(HP_PARENTESCO),
+    telefono: col(HP_TELEFONO),
+    telPaciente: colOpcional(HP_TELPACIENTE),
+    enfermedades: colOpcional(HP_ENFERMEDADES),
+    medicamentos: colOpcional(HP_MEDICAMENTOS)
+  };
+  return { sheet: sheet, datos: datos, c: c };
+}
+
+function buscarPaciente(p, rut) {
+  for (let i = 1; i < p.datos.length; i++) {
+    if (normalizarRut(p.datos[i][p.c.rut]) === rut) return i;
+  }
+  return -1;
+}
+
+function leerPaciente(p, i) {
+  const f = p.datos[i], c = p.c;
+  return {
+    run: String(f[c.rut]),
+    nombre: String(f[c.nombre]),
+    condicion: String(f[c.condicion]),
+    preferencias: String(f[c.preferencias]),
+    contactoNombre: String(f[c.contacto]),
+    parentesco: String(f[c.parentesco]),
+    telefono: String(f[c.telefono]),
+    telefonoPaciente: c.telPaciente !== -1 ? String(f[c.telPaciente]) : "",
+    enfermedades: c.enfermedades !== -1 ? String(f[c.enfermedades]) : "",
+    medicamentos: c.medicamentos !== -1 ? String(f[c.medicamentos]) : ""
+  };
+}
+
+// Un paciente edita su perfil. El RUN y el nombre NO se pueden cambiar (lo usa index.html).
+// El teléfono del paciente es obligatorio; salud y contacto de emergencia son opcionales.
+function actualizarPerfil(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+  const rut = normalizarRut(data.rut);
+  if (!rut) return respuesta({ status: "error", message: "RUN vacío" });
+
+  const p = abrirPacientes();
+  const i = buscarPaciente(p, rut);
+  if (i === -1) return respuesta({ status: "not_found" });
+
+  const telPac = String(data.telefonoPaciente || "").trim();
+  if (!telPac) return respuesta({ status: "missing_phone", message: "El teléfono del paciente es obligatorio" });
+  const telCon = String(data.telefono || "").trim();
+  if (!telefonoValido(telPac) || (telCon && !telefonoValido(telCon))) {
+    return respuesta({ status: "invalid_phone", message: "Revisa el formato del teléfono" });
+  }
+  avisarColumnasFaltantes(p, data);
+
+  const fila = i + 1;
+  const poner = (columna, valor) => p.sheet.getRange(fila, columna + 1).setValue(comoTexto(valor));
+  poner(p.c.condicion, limitar(data.condicion, 200));
+  poner(p.c.preferencias, limitar(data.preferencias, 300));
+  poner(p.c.contacto, limitar(data.contactoNombre, 120));
+  poner(p.c.parentesco, limitar(data.parentesco, 60));
+  poner(p.c.telefono, telCon);
+  poner(p.c.telPaciente, telPac);
+  if (p.c.enfermedades !== -1) poner(p.c.enfermedades, limitar(data.enfermedades, 500));
+  if (p.c.medicamentos !== -1) poner(p.c.medicamentos, limitar(data.medicamentos, 500));
+
+  const actualizado = abrirPacientes();
+  return respuesta({ status: "success", paciente: leerPaciente(actualizado, i) });
+}
+
+// Acepta números, +, paréntesis, guiones y espacios (7 a 20 caracteres)
+function telefonoValido(t) {
+  return /^[0-9+()\s-]{7,20}$/.test(String(t));
+}
+
+// Evita que Sheets interprete como fórmula un texto que empieza con = + - @
+function comoTexto(v) {
+  const s = String(v == null ? "" : v).trim();
+  return /^[=+\-@]/.test(s) ? "'" + s : s;
+}
+
+// ---------- AGENDA ----------
+
+// Devuelve especialidades y fechas disponibles (lo usa index.html)
+function consultarAgenda(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+  const sheet = abrirHoja();
+  const datos = sheet.getDataRange().getValues();
+  const c = columnas(datos[0]);
+  return respuesta({ status: "success", especialidades: calcularAgenda(datos, c) });
+}
+
+// Agrega una cita nueva como una fila en la hoja (lo usa index.html)
+function agendarCita(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+
+  const rutTexto = String(data.rut || "").trim();
+  const rut = normalizarRut(rutTexto);
+  if (!rut) return respuesta({ status: "error", message: "RUT vacío" });
+
+  // El nombre sale de la pestaña Pacientes: hay que estar registrado
+  const p = abrirPacientes();
+  const ip = buscarPaciente(p, rut);
+  if (ip === -1) return respuesta({ status: "not_registered", message: "Debes registrarte primero" });
+  const nombrePaciente = String(p.datos[ip][p.c.nombre]).trim();
+
+  const iso = String(data.fecha || "");
+  const fecha = fechaDesdeISO(iso);
+  if (!fecha) return respuesta({ status: "error", message: "Fecha inválida" });
+
+  const sheet = abrirHoja();
+  const datos = sheet.getDataRange().getValues();
+  const c = columnas(datos[0]);
+  if (c.especialidad === -1) {
+    throw new Error("Falta la columna: Especialidad (o Motivo) en la hoja de citas");
+  }
+
+  // La especialidad y la fecha deben existir en la agenda y tener cupo
+  const esp = calcularAgenda(datos, c).find(e => limpiar(e.nombre) === limpiar(data.especialidad));
+  if (!esp) return respuesta({ status: "invalid", message: "Especialidad no disponible" });
+  const dia = esp.fechas.find(f => f.fecha === iso);
+  if (!dia) return respuesta({ status: "invalid", message: "Esa fecha no está disponible" });
+  if (dia.libres <= 0) return respuesta({ status: "full", message: "Ya no quedan cupos ese día" });
+
+  // Evita agendar dos veces la misma especialidad el mismo día
+  for (let i = 1; i < datos.length; i++) {
+    if (normalizarRut(datos[i][c.rut]) === rut &&
+        normalizarFecha(datos[i][c.fecha]) === fecha &&
+        limpiar(datos[i][c.especialidad]) === limpiar(esp.nombre)) {
+      return respuesta({ status: "duplicate", message: "Ya tienes esa cita" });
+    }
+  }
+
+  const fila = new Array(datos[0].length).fill("");
+  fila[c.rut] = rutTexto;
+  fila[c.fecha] = fecha;
+  fila[c.estado] = ESTADO_AGENDADA;
+  fila[c.especialidad] = esp.nombre;
+  if (c.nombre !== -1) fila[c.nombre] = comoTexto(nombrePaciente);
+  if (c.centro !== -1) fila[c.centro] = String(data.centro || "").trim();
+
+  sheet.appendRow(fila);
+  return respuesta({ status: "success" });
+}
+
+// Lee la pestaña "Especialidades": Especialidad | Lunes | Martes | Miércoles | Jueves | Viernes
+// (cada día lleva el cupo de ese día; vacío o 0 = no atiende ese día)
+function leerEspecialidades() {
+  const hoja = abrirLibro().getSheetByName(HOJA_ESPECIALIDADES);
+  if (!hoja) throw new Error('Falta la pestaña "' + HOJA_ESPECIALIDADES + '"');
+  const datos = hoja.getDataRange().getValues();
+  const limpios = datos[0].map(limpiar);
+  const col = (nombre) => {
+    const i = limpios.indexOf(nombre);
+    if (i === -1) throw new Error('Falta la columna "' + nombre + '" en la pestaña ' + HOJA_ESPECIALIDADES);
+    return i;
+  };
+  const iNombre = col("especialidad");
+  const iDias = ["lunes", "martes", "miercoles", "jueves", "viernes"].map(col);
+
+  const lista = [];
+  for (let i = 1; i < datos.length; i++) {
+    const nombre = String(datos[i][iNombre]).trim();
+    if (!nombre) continue;
+    lista.push({ nombre: nombre, cupos: iDias.map(ci => Number(datos[i][ci]) || 0) });
+  }
+  return lista;
+}
+
+// Para cada especialidad, las fechas desde mañana hasta DIAS_ADELANTE con sus cupos libres
+function calcularAgenda(datos, c) {
+  const especialidades = leerEspecialidades();
+
+  // Citas ya tomadas: "especialidad|dd-MM-yyyy" -> cantidad
+  const tomadas = {};
+  if (c.especialidad !== -1) {
+    for (let i = 1; i < datos.length; i++) {
+      const esp = limpiar(datos[i][c.especialidad]);
+      if (!esp) continue;
+      const clave = esp + "|" + normalizarFecha(datos[i][c.fecha]);
+      tomadas[clave] = (tomadas[clave] || 0) + 1;
+    }
+  }
+
+  const hoy = Utilities.formatDate(new Date(), ZONA, "yyyy-MM-dd").split("-").map(Number);
+  const resultado = [];
+
+  especialidades.forEach(e => {
+    const fechas = [];
+    for (let k = 1; k <= DIAS_ADELANTE; k++) {
+      const d = new Date(Date.UTC(hoy[0], hoy[1] - 1, hoy[2] + k, 12));
+      const dia = Number(Utilities.formatDate(d, ZONA, "u"));   // 1 = lunes ... 7 = domingo
+      if (dia > 5) continue;
+      const cupo = e.cupos[dia - 1];
+      if (cupo <= 0) continue;
+      const iso = Utilities.formatDate(d, ZONA, "yyyy-MM-dd");
+      const usados = tomadas[limpiar(e.nombre) + "|" + fechaDesdeISO(iso)] || 0;
+      fechas.push({ fecha: iso, libres: Math.max(cupo - usados, 0), cupo: cupo });
+    }
+    resultado.push({ nombre: e.nombre, fechas: fechas });
+  });
+  return resultado;
+}
+
+// ---------- FILA DE ESPERA ----------
+
+// Llama al siguiente paciente en espera (lo usa panel.html)
+function llamarSiguiente(data) {
+  if (data.token !== TOKEN_PERSONAL) {
+    return respuesta({ status: "error", message: "Clave incorrecta" });
+  }
+
+  const sheet = abrirHoja();
+  const datos = sheet.getDataRange().getValues();
+  const c = columnas(datos[0]);
+  const hoy = Utilities.formatDate(new Date(), ZONA, "dd-MM-yyyy");
+
+  // Busca al de menor turno que esté en espera
+  let sig = -1, menor = Infinity;
+  for (let i = 1; i < datos.length; i++) {
+    if (datos[i][c.estado] !== ESTADO_ESPERA) continue;
+    if (EXIGIR_FECHA_HOY && normalizarFecha(datos[i][c.fecha]) !== hoy) continue;
+    const t = Number(datos[i][c.turno]);
+    if (t < menor) { menor = t; sig = i; }
+  }
+  if (sig === -1) return respuesta({ status: "empty" });
+
+  // Los que estaban "Llamado" pasan a "Atendido"
+  for (let i = 1; i < datos.length; i++) {
+    if (datos[i][c.estado] === ESTADO_LLAMADO) {
+      sheet.getRange(i + 1, c.estado + 1).setValue(ESTADO_ATENDIDO);
+    }
+  }
+  sheet.getRange(sig + 1, c.estado + 1).setValue(ESTADO_LLAMADO);
+  return respuesta({ status: "success", turno: menor });
+}
+
+// Devuelve el estado de un paciente (lo usa index.html)
+function consultarEstado(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+
+  const rut = normalizarRut(data.rut);
+  if (!rut) return respuesta({ status: "error", message: "RUT vacío" });
+
+  const sheet = abrirHoja();
+  const datos = sheet.getDataRange().getValues();
+  const c = columnas(datos[0]);
+
+  const meson = estadoMeson(rut);
+
+  const i = buscarFila(datos, c, rut);
+  if (i === -1) {
+    return respuesta({ status: "success", estado: "", turno: 0, turnoActual: 0, delante: 0, meson: meson });
+  }
+
+  const fecha = normalizarFecha(datos[i][c.fecha]);
+  const miTurno = Number(datos[i][c.turno]) || 0;
+  let turnoActual = 0, delante = 0;
+
+  for (let j = 1; j < datos.length; j++) {
+    if (normalizarFecha(datos[j][c.fecha]) !== fecha) continue;
+    const t = Number(datos[j][c.turno]) || 0;
+    if (datos[j][c.estado] === ESTADO_LLAMADO && t > turnoActual) turnoActual = t;
+    if (datos[j][c.estado] === ESTADO_ESPERA && miTurno && t < miTurno) delante++;
+  }
+
+  return respuesta({
+    status: "success",
+    estado: datos[i][c.estado],
+    turno: miTurno,
+    turnoActual: turnoActual,
+    delante: delante,
+    meson: meson
+  });
+}
+
+// Elige la cita "activa" del paciente. Entre las de hoy: primero la que está siendo
+// llamada, luego la que espera, luego la pendiente (agendada) y al final la ya atendida.
+// Si no hay citas hoy, toma la primera que no esté atendida (útil para pruebas).
+function buscarFila(datos, c, rut) {
+  const hoy = Utilities.formatDate(new Date(), ZONA, "dd-MM-yyyy");
+  const prioridad = (estado) => {
+    if (estado === ESTADO_LLAMADO) return 1;
+    if (estado === ESTADO_ESPERA) return 2;
+    if (estado === ESTADO_ATENDIDO) return 4;
+    return 3;
+  };
+
+  let mejor = -1, mejorP = 99, pendiente = -1, primera = -1;
+  for (let i = 1; i < datos.length; i++) {
+    if (normalizarRut(datos[i][c.rut]) !== rut) continue;
+    if (primera === -1) primera = i;
+    if (pendiente === -1 && datos[i][c.estado] !== ESTADO_ATENDIDO) pendiente = i;
+    if (normalizarFecha(datos[i][c.fecha]) !== hoy) continue;
+    const p = prioridad(datos[i][c.estado]);
+    if (p < mejorP) { mejorP = p; mejor = i; }
+  }
+  if (mejor !== -1) return mejor;
+  return pendiente !== -1 ? pendiente : primera;
+}
+
+// Devuelve todas las citas de un paciente (lo usa index.html en "Mis Citas")
+function consultarCitas(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+  const rut = normalizarRut(data.rut);
+  if (!rut) return respuesta({ status: "error", message: "RUN vacío" });
+
+  const sheet = abrirHoja();
+  const datos = sheet.getDataRange().getValues();
+  const c = columnas(datos[0]);
+
+  const citas = [];
+  for (let i = 1; i < datos.length; i++) {
+    if (normalizarRut(datos[i][c.rut]) !== rut) continue;
+    const p = normalizarFecha(datos[i][c.fecha]).split("-");   // dd-MM-yyyy
+    citas.push({
+      fecha: p.length === 3 ? p[2] + "-" + p[1] + "-" + p[0] : "",   // yyyy-MM-dd
+      especialidad: c.especialidad !== -1 ? String(datos[i][c.especialidad]) : "",
+      centro: c.centro !== -1 ? String(datos[i][c.centro]) : "",
+      estado: String(datos[i][c.estado] || "")
+    });
+  }
+  return respuesta({ status: "success", citas: citas });
+}
+
+// ---------- MESÓN (atención sin cita) ----------
+
+function abrirMeson() {
+  const sheet = abrirLibro().getSheetByName(HOJA_MESON);
+  if (!sheet) throw new Error('Falta la pestaña "' + HOJA_MESON + '"');
+  const datos = sheet.getDataRange().getValues();
+  const limpios = datos[0].map(limpiar);
+  const col = (opciones, obligatoria) => {
+    for (const nombre of opciones) {
+      const i = limpios.indexOf(limpiar(nombre));
+      if (i !== -1) return i;
+    }
+    if (obligatoria) throw new Error('Falta la columna "' + opciones[0] + '" en la pestaña ' + HOJA_MESON);
+    return -1;
+  };
+  const c = {
+    fecha: col(HM_FECHA, true),
+    rut: col(HM_RUT, true),
+    nombre: col(HM_NOMBRE, false),
+    turno: col(HM_TURNO, true),
+    estado: col(HM_ESTADO, true)
+  };
+  return { sheet: sheet, datos: datos, c: c };
+}
+
+// Estado del turno de mesón de un paciente (null si no tiene turno hoy o la pestaña falla)
+function estadoMeson(rut) {
+  try {
+    const m = abrirMeson();
+    const hoy = Utilities.formatDate(new Date(), ZONA, "dd-MM-yyyy");
+    const prioridad = (e) => e === ESTADO_LLAMADO ? 1 : (e === ESTADO_ESPERA ? 2 : 3);
+
+    let mejor = -1, mejorP = 99, turnoActual = 0;
+    for (let i = 1; i < m.datos.length; i++) {
+      if (normalizarFecha(m.datos[i][m.c.fecha]) !== hoy) continue;
+      if (m.datos[i][m.c.estado] === ESTADO_LLAMADO) {
+        const t = Number(m.datos[i][m.c.turno]) || 0;
+        if (t > turnoActual) turnoActual = t;
+      }
+      if (normalizarRut(m.datos[i][m.c.rut]) !== rut) continue;
+      const p = prioridad(m.datos[i][m.c.estado]);
+      if (p < mejorP) { mejorP = p; mejor = i; }
+    }
+    if (mejor === -1) return null;
+
+    const miTurno = Number(m.datos[mejor][m.c.turno]) || 0;
+    let delante = 0;
+    for (let i = 1; i < m.datos.length; i++) {
+      if (normalizarFecha(m.datos[i][m.c.fecha]) !== hoy) continue;
+      const t = Number(m.datos[i][m.c.turno]) || 0;
+      if (m.datos[i][m.c.estado] === ESTADO_ESPERA && t < miTurno) delante++;
+    }
+    return { turno: miTurno, estado: String(m.datos[mejor][m.c.estado]), turnoActual: turnoActual, delante: delante };
+  } catch (e) {
+    return null;
+  }
+}
+
+// Un paciente registrado toma un turno de espera para el mesón (lo usa index.html)
+function tomarTurnoMeson(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+  const rutTexto = String(data.rut || "").trim();
+  const rut = normalizarRut(rutTexto);
+  if (!rut) return respuesta({ status: "error", message: "RUN vacío" });
+
+  const p = abrirPacientes();
+  const ip = buscarPaciente(p, rut);
+  if (ip === -1) return respuesta({ status: "not_registered", message: "Debes registrarte primero" });
+  const nombre = String(p.datos[ip][p.c.nombre]).trim();
+
+  const m = abrirMeson();
+  const hoy = Utilities.formatDate(new Date(), ZONA, "dd-MM-yyyy");
+
+  // Numeración propia del mesón, por día; no se puede tener dos turnos esperando a la vez
+  let max = 0;
+  for (let i = 1; i < m.datos.length; i++) {
+    if (normalizarFecha(m.datos[i][m.c.fecha]) !== hoy) continue;
+    const t = Number(m.datos[i][m.c.turno]) || 0;
+    if (t > max) max = t;
+    if (normalizarRut(m.datos[i][m.c.rut]) === rut) {
+      const e = m.datos[i][m.c.estado];
+      if (e === ESTADO_ESPERA || e === ESTADO_LLAMADO) {
+        return respuesta({ status: "already", turno: t });
+      }
+    }
+  }
+  const turno = max + 1;
+
+  const fila = new Array(m.datos[0].length).fill("");
+  fila[m.c.fecha] = "'" + hoy;   // como texto, para que Sheets no la reinterprete
+  fila[m.c.rut] = comoTexto(rutTexto);
+  if (m.c.nombre !== -1) fila[m.c.nombre] = comoTexto(nombre);
+  fila[m.c.turno] = turno;
+  fila[m.c.estado] = ESTADO_ESPERA;
+  m.sheet.appendRow(fila);
+
+  return respuesta({ status: "success", turno: turno });
+}
+
+// Llama al siguiente paciente del mesón (lo usa panel.html)
+function llamarSiguienteMeson(data) {
+  if (data.token !== TOKEN_PERSONAL) {
+    return respuesta({ status: "error", message: "Clave incorrecta" });
+  }
+  const m = abrirMeson();
+  const hoy = Utilities.formatDate(new Date(), ZONA, "dd-MM-yyyy");
+
+  let sig = -1, menor = Infinity;
+  for (let i = 1; i < m.datos.length; i++) {
+    if (m.datos[i][m.c.estado] !== ESTADO_ESPERA) continue;
+    if (normalizarFecha(m.datos[i][m.c.fecha]) !== hoy) continue;
+    const t = Number(m.datos[i][m.c.turno]) || 0;
+    if (t < menor) { menor = t; sig = i; }
+  }
+  if (sig === -1) return respuesta({ status: "empty" });
+
+  // Los que estaban "Llamado" pasan a "Atendido"
+  for (let i = 1; i < m.datos.length; i++) {
+    if (m.datos[i][m.c.estado] === ESTADO_LLAMADO) {
+      m.sheet.getRange(i + 1, m.c.estado + 1).setValue(ESTADO_ATENDIDO);
+    }
+  }
+  m.sheet.getRange(sig + 1, m.c.estado + 1).setValue(ESTADO_LLAMADO);
+  return respuesta({ status: "success", turno: menor });
+}
+
+// ---------- UTILIDADES ----------
+
+function abrirLibro() {
+  const ss = ID_HOJA
+    ? SpreadsheetApp.openById(ID_HOJA)
+    : SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) {
+    throw new Error("El script no está vinculado a una hoja. Ábrelo desde Extensiones > Apps Script dentro de tu Google Sheets, o pega el ID de la hoja en ID_HOJA.");
+  }
+  return ss;
+}
+
+function abrirHoja() {
+  const ss = abrirLibro();
+  if (!HOJA) return ss.getSheets()[0];
+  const sheet = ss.getSheetByName(HOJA);
+  if (!sheet) {
+    const nombres = ss.getSheets().map(s => s.getName()).join(", ");
+    throw new Error('No existe la pestaña "' + HOJA + '". Pestañas disponibles: ' + nombres);
+  }
+  return sheet;
+}
+
+function limpiar(texto) {
+  return String(texto)
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function columnas(encabezados) {
+  const limpios = encabezados.map(limpiar);
+  const buscar = (opciones) => {
+    for (const nombre of opciones) {
+      const i = limpios.indexOf(limpiar(nombre));
+      if (i !== -1) return i;
+    }
+    throw new Error("Falta la columna: " + opciones[0]);
+  };
+  const buscarOpcional = (opciones) => {
+    for (const nombre of opciones) {
+      const i = limpios.indexOf(limpiar(nombre));
+      if (i !== -1) return i;
+    }
+    return -1;
+  };
+  return {
+    rut: buscar(H_RUT),
+    fecha: buscar(H_FECHA),
+    estado: buscar(H_ESTADO),
+    turno: buscar(H_TURNO),
+    nombre: buscarOpcional(H_NOMBRE),
+    centro: buscarOpcional(H_CENTRO),
+    especialidad: buscarOpcional(H_ESPECIALIDAD)
+  };
+}
+
+function normalizarRut(v) {
+  return String(v || "").replace(/[^0-9kK]/g, "").toUpperCase();
+}
+
+function normalizarFecha(v) {
+  if (v instanceof Date) return Utilities.formatDate(v, ZONA, "dd-MM-yyyy");
+  const p = String(v).trim().split(/[-\/]/);
+  if (p.length !== 3) return String(v).trim();
+  return p[0].padStart(2, "0") + "-" + p[1].padStart(2, "0") + "-" + p[2];
+}
+
+// Convierte "2026-11-10" a "10-11-2026"
+function fechaDesdeISO(iso) {
+  const p = String(iso || "").split("-");
+  if (p.length !== 3 || p[0].length !== 4) return "";
+  return p[2].padStart(2, "0") + "-" + p[1].padStart(2, "0") + "-" + p[0];
+}
+
+function respuesta(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// ---------- SENSORES (ambiente de la sala de espera) ----------
+
+const HS_ZONA = ["Zona"];
+const HS_LUZ = ["Luz"];
+const HS_SONIDO = ["Sonido"];
+const HS_PERSONAS = ["Personas"];
+const HS_ACTUALIZADO = ["Actualizado"];
+const HS_ORIGEN = ["Origen"];
+
+// Límites de cada factor: los de la pestaña Umbrales, o los de por defecto
+function leerUmbrales() {
+  const u = JSON.parse(JSON.stringify(UMBRALES_POR_DEFECTO));
+  const hoja = abrirLibro().getSheetByName(HOJA_UMBRALES);
+  if (!hoja) return u;
+  const datos = hoja.getDataRange().getValues();
+  if (datos.length < 2) return u;
+  const limpios = datos[0].map(limpiar);
+  const iF = limpios.indexOf("factor"), iM = limpios.indexOf("mediodesde");
+  const iA = limpios.indexOf("altodesde"), iI = limpios.indexOf("invertir");
+  if (iF === -1 || iM === -1 || iA === -1) return u;
+  for (let i = 1; i < datos.length; i++) {
+    const f = limpiar(datos[i][iF]);
+    if (!u[f]) continue;
+    const m = Number(datos[i][iM]), a = Number(datos[i][iA]);
+    if (datos[i][iM] !== "" && datos[i][iA] !== "" && isFinite(m) && isFinite(a) && m < a) {
+      u[f].medio = m;
+      u[f].alto = a;
+    }
+    if (iI !== -1 && f !== "personas") {
+      u[f].invertir = ["si", "true", "1"].indexOf(limpiar(datos[i][iI])) !== -1;
+    }
+  }
+  return u;
+}
+
+// 0 = bajo, 1 = medio, 2 = alto. El nivel SIEMPRE sale del valor numérico
+function nivelDe(valor, u) {
+  return valor >= u.alto ? 2 : (valor >= u.medio ? 1 : 0);
+}
+
+function abrirSensores() {
+  const sheet = abrirLibro().getSheetByName(HOJA_SENSORES);
+  if (!sheet) throw new Error('Falta la pestaña "' + HOJA_SENSORES + '"');
+  const datos = sheet.getDataRange().getValues();
+  const limpios = datos[0].map(limpiar);
+  const col = (opciones, obligatoria) => {
+    for (const nombre of opciones) {
+      const i = limpios.indexOf(limpiar(nombre));
+      if (i !== -1) return i;
+    }
+    if (obligatoria) throw new Error('Falta la columna "' + opciones[0] + '" en la pestaña ' + HOJA_SENSORES);
+    return -1;
+  };
+  const c = {
+    zona: col(HS_ZONA, true),
+    luz: col(HS_LUZ, true),
+    sonido: col(HS_SONIDO, true),
+    personas: col(HS_PERSONAS, true),
+    actualizado: col(HS_ACTUALIZADO, true),
+    origen: col(HS_ORIGEN, false)
+  };
+  return { sheet: sheet, datos: datos, c: c };
+}
+
+// El circuito (o el simulador) envía una lectura: se guarda UNA fila por zona (lo usa el ESP32)
+function registrarLectura(data) {
+  if (data.token !== TOKEN_SENSORES) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+  const luz = Number(data.luz), sonido = Number(data.sonido), personas = Number(data.personas);
+  if (![luz, sonido, personas].every(isFinite)) {
+    return respuesta({ status: "error", message: "Lecturas inválidas" });
+  }
+  const lim = (v, max) => Math.max(0, Math.min(max, Math.round(v)));
+  const zona = String(data.zona || ZONA_SALA).trim() || ZONA_SALA;
+  const origen = data.origen === "real" ? "real" : "simulado";
+
+  const s = abrirSensores();
+  let fila = -1;
+  for (let i = 1; i < s.datos.length; i++) {
+    if (limpiar(s.datos[i][s.c.zona]) === limpiar(zona)) { fila = i + 1; break; }
+  }
+
+  const v = { luz: lim(luz, 4095), sonido: lim(sonido, 4095), personas: lim(personas, 999) };
+  if (fila === -1) {
+    const nueva = new Array(s.datos[0].length).fill("");
+    nueva[s.c.zona] = zona;
+    nueva[s.c.luz] = v.luz;
+    nueva[s.c.sonido] = v.sonido;
+    nueva[s.c.personas] = v.personas;
+    nueva[s.c.actualizado] = new Date();
+    if (s.c.origen !== -1) nueva[s.c.origen] = origen;
+    s.sheet.appendRow(nueva);
+  } else {
+    const poner = (columna, valor) => s.sheet.getRange(fila, columna + 1).setValue(valor);
+    poner(s.c.luz, v.luz);
+    poner(s.c.sonido, v.sonido);
+    poner(s.c.personas, v.personas);
+    poner(s.c.actualizado, new Date());
+    if (s.c.origen !== -1) poner(s.c.origen, origen);
+  }
+  return respuesta({ status: "success" });
+}
+
+// La app pide el ambiente de cada zona: valores, niveles (calculados desde el valor) y antigüedad
+function consultarSensores(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+  const s = abrirSensores();
+  const u = leerUmbrales();
+  const ahora = new Date();
+  const zonas = [];
+
+  for (let i = 1; i < s.datos.length; i++) {
+    const f = s.datos[i];
+    const nombre = String(f[s.c.zona]).trim();
+    if (!nombre) continue;
+
+    // Si el sensor de luz o sonido está "al revés" (Invertir = si), se da vuelta la escala
+    const normal = (v, k) => {
+      const n = Number(v) || 0;
+      return (u[k].invertir && u[k].max) ? Math.max(0, u[k].max - n) : n;
+    };
+    const lecturas = {
+      luz: normal(f[s.c.luz], "luz"),
+      sonido: normal(f[s.c.sonido], "sonido"),
+      personas: Number(f[s.c.personas]) || 0
+    };
+
+    const niveles = {};
+    let maximo = 0;
+    Object.keys(lecturas).forEach(k => {
+      niveles[k] = nivelDe(lecturas[k], u[k]);
+      if (niveles[k] > maximo) maximo = niveles[k];
+    });
+    const causas = maximo > 0 ? Object.keys(niveles).filter(k => niveles[k] === maximo) : [];
+
+    let fecha = f[s.c.actualizado];
+    if (!(fecha instanceof Date)) fecha = fecha ? new Date(fecha) : null;
+    const valida = fecha instanceof Date && !isNaN(fecha.getTime());
+    const segundos = valida ? Math.max(0, Math.round((ahora - fecha) / 1000)) : null;
+
+    zonas.push({
+      zona: nombre,
+      luz: { valor: lecturas.luz, nivel: niveles.luz },
+      sonido: { valor: lecturas.sonido, nivel: niveles.sonido },
+      personas: { valor: lecturas.personas, nivel: niveles.personas },
+      nivel: maximo,
+      causas: causas,
+      hora: valida ? Utilities.formatDate(fecha, ZONA, "HH:mm") : "",
+      segundos: segundos,
+      vencido: segundos === null || segundos > SENSORES_VENCIDO_SEG,
+      origen: s.c.origen !== -1 ? String(f[s.c.origen]) : ""
+    });
+  }
+  return respuesta({ status: "success", zonas: zonas, umbrales: u });
+}
+
+// ---------- ALERTAS SOS ----------
+
+const HOJA_SOS = "SOS";   // Hora | Rut | Nombre | Zona | Estado | Atendida
+const SOS_PENDIENTE = "Pendiente";
+const SOS_ATENDIDA = "Atendida";
+// Zonas que se pueden informar (deben coincidir con las de la app y las del panel)
+const ZONAS_SOS = ["Sala de espera", "Box 1", "Box 2", "Box 3", "Box 4", "Box 5", "Box 6", "Zona baja de estímulos", "Entrada"];
+const HSO_HORA = ["Hora"];
+const HSO_RUT = ["Rut"];
+const HSO_NOMBRE = ["Nombre"];
+const HSO_ZONA = ["Zona"];
+const HSO_ESTADO = ["Estado"];
+const HSO_ATENDIDA = ["Atendida"];
+
+function abrirSos() {
+  const sheet = abrirLibro().getSheetByName(HOJA_SOS);
+  if (!sheet) throw new Error('Falta la pestaña "' + HOJA_SOS + '"');
+  const datos = sheet.getDataRange().getValues();
+  const limpios = datos[0].map(limpiar);
+  const col = (opciones) => {
+    for (const nombre of opciones) {
+      const i = limpios.indexOf(limpiar(nombre));
+      if (i !== -1) return i;
+    }
+    throw new Error('Falta la columna "' + opciones[0] + '" en la pestaña ' + HOJA_SOS);
+  };
+  const c = {
+    hora: col(HSO_HORA), rut: col(HSO_RUT), nombre: col(HSO_NOMBRE),
+    zona: col(HSO_ZONA), estado: col(HSO_ESTADO), atendida: col(HSO_ATENDIDA)
+  };
+  return { sheet: sheet, datos: datos, c: c };
+}
+
+// Un paciente pide ayuda (lo usa index.html). Mientras haya una alerta pendiente, no se duplica
+function crearSos(data) {
+  if (data.token !== TOKEN) {
+    return respuesta({ status: "error", message: "No autorizado" });
+  }
+  const rutTexto = String(data.rut || "").trim();
+  const rut = normalizarRut(rutTexto);
+  if (!rut) return respuesta({ status: "error", message: "RUN vacío" });
+
+  const pedida = String(data.zona || "").trim();
+  const zona = ZONAS_SOS.find(z => limpiar(z) === limpiar(pedida)) || ZONAS_SOS[0];
+
+  let nombre = "Paciente sin registro";
+  try {
+    const p = abrirPacientes();
+    const ip = buscarPaciente(p, rut);
+    if (ip !== -1) nombre = String(p.datos[ip][p.c.nombre]).trim() || nombre;
+  } catch (e) { /* si la pestaña Pacientes falla, la alerta se envía igual */ }
+
+  const s = abrirSos();
+  for (let i = 1; i < s.datos.length; i++) {
+    if (normalizarRut(s.datos[i][s.c.rut]) === rut && s.datos[i][s.c.estado] === SOS_PENDIENTE) {
+      if (s.datos[i][s.c.zona] !== zona) s.sheet.getRange(i + 1, s.c.zona + 1).setValue(zona);   // actualiza dónde está
+      let h = s.datos[i][s.c.hora];
+      if (!(h instanceof Date)) h = h ? new Date(h) : null;
+      const hora = (h instanceof Date && !isNaN(h.getTime())) ? Utilities.formatDate(h, ZONA, "HH:mm") : "";
+      return respuesta({ status: "already", hora: hora });
+    }
+  }
+
+  const ahora = new Date();
+  const fila = new Array(s.datos[0].length).fill("");
+  fila[s.c.hora] = ahora;
+  fila[s.c.rut] = comoTexto(rutTexto);
+  fila[s.c.nombre] = comoTexto(nombre);
+  fila[s.c.zona] = zona;
+  fila[s.c.estado] = SOS_PENDIENTE;
+  s.sheet.appendRow(fila);
+  return respuesta({ status: "success", hora: Utilities.formatDate(ahora, ZONA, "HH:mm") });
+}
+
+// El panel pide las alertas pendientes (requiere la clave del personal)
+function listarSos(data) {
+  if (data.token !== TOKEN_PERSONAL) {
+    return respuesta({ status: "error", message: "Clave incorrecta" });
+  }
+  const s = abrirSos();
+  const ahora = new Date();
+  const alertas = [];
+  for (let i = 1; i < s.datos.length; i++) {
+    if (s.datos[i][s.c.estado] !== SOS_PENDIENTE) continue;
+    let h = s.datos[i][s.c.hora];
+    if (!(h instanceof Date)) h = h ? new Date(h) : null;
+    const valida = h instanceof Date && !isNaN(h.getTime());
+    alertas.push({
+      id: i + 1,   // número de fila en la hoja
+      rut: String(s.datos[i][s.c.rut]),
+      nombre: String(s.datos[i][s.c.nombre]),
+      zona: String(s.datos[i][s.c.zona]),
+      hora: valida ? Utilities.formatDate(h, ZONA, "HH:mm") : "",
+      minutos: valida ? Math.max(0, Math.round((ahora - h) / 60000)) : 0
+    });
+  }
+  return respuesta({ status: "success", alertas: alertas });
+}
+
+// El personal marca una alerta como atendida
+function atenderSos(data) {
+  if (data.token !== TOKEN_PERSONAL) {
+    return respuesta({ status: "error", message: "Clave incorrecta" });
+  }
+  const id = Number(data.id);
+  const rut = normalizarRut(data.rut);
+  const s = abrirSos();
+  const i = id - 1;
+  if (!(id >= 2) || i >= s.datos.length || normalizarRut(s.datos[i][s.c.rut]) !== rut) {
+    return respuesta({ status: "not_found" });
+  }
+  if (s.datos[i][s.c.estado] !== SOS_PENDIENTE) return respuesta({ status: "already" });
+  s.sheet.getRange(id, s.c.estado + 1).setValue(SOS_ATENDIDA);
+  s.sheet.getRange(id, s.c.atendida + 1).setValue(new Date());
+  return respuesta({ status: "success" });
+}
+
+// Para comprobar qué versión está publicada: abre la URL /exec en el navegador
+function doGet() {
+  return ContentService.createTextOutput("Senti script - " + VERSION);
+}
+
+// ---------- LIMPIEZA AUTOMÁTICA DE CITAS PASADAS ----------
+
+// Convierte una fecha a número yyyyMMdd para compararlas (0 si no se entiende)
+function claveFecha(v) {
+  const p = normalizarFecha(v).split("-");   // dd-MM-yyyy
+  if (p.length !== 3) return 0;
+  const n = Number(p[2] + p[1] + p[0]);
+  return isNaN(n) ? 0 : n;
+}
+
+// Quita de la hoja de citas las que tienen fecha anterior a hoy (las de hoy se quedan).
+// Con simular = true solo cuenta cuántas quitaría, sin tocar nada.
+function limpiezaCitas(simular) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const sheet = abrirHoja();
+    const datos = sheet.getDataRange().getValues();
+    const c = columnas(datos[0]);
+    const hoy = Number(Utilities.formatDate(new Date(), ZONA, "yyyyMMdd"));
+
+    const pasadas = [];   // posiciones en "datos" (la fila 0 es el encabezado)
+    for (let i = 1; i < datos.length; i++) {
+      const f = claveFecha(datos[i][c.fecha]);
+      if (f > 0 && f < hoy) pasadas.push(i);   // fecha vacía o ilegible: no se toca
+    }
+    if (simular || !pasadas.length) return pasadas.length;
+
+    if (GUARDAR_HISTORIAL) {
+      const ss = abrirLibro();
+      let hist = ss.getSheetByName(HOJA_HISTORIAL);
+      if (!hist) {
+        hist = ss.insertSheet(HOJA_HISTORIAL);
+        hist.appendRow(datos[0]);
+      }
+      const filas = pasadas.map(i => datos[i]);
+      hist.getRange(hist.getLastRow() + 1, 1, filas.length, filas[0].length).setValues(filas);
+    }
+
+    // De abajo hacia arriba, para que los números de fila no se muevan al borrar
+    for (let k = pasadas.length - 1; k >= 0; k--) {
+      sheet.deleteRow(pasadas[k] + 1);
+    }
+    return pasadas.length;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Esta es la que ejecuta el activador diario
+function limpiarCitasPasadas() {
+  const n = limpiezaCitas(false);
+  Logger.log("Citas pasadas retiradas: " + n);
+}
+
+// Ejecútala a mano para ver cuántas se retirarían, sin borrar nada
+function simularLimpieza() {
+  Logger.log("Se retirarían " + limpiezaCitas(true) + " citas pasadas (no se borró nada)");
+}
+
+// Ejecútala UNA vez para programar la limpieza todos los días entre las 2 y las 3 a.m.
+function crearActivador() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === "limpiarCitasPasadas")
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger("limpiarCitasPasadas").timeBased().everyDays(1).atHour(2).create();
+  Logger.log("Activador creado: limpiarCitasPasadas, todos los días entre las 2 y las 3 a.m.");
+}
+
+// ---------- PRUEBAS: ejecútalas desde el editor y mira el registro ----------
+
+function probar() {
+  const e = { postData: { contents: JSON.stringify({ rut: "18.456.789-2", token: TOKEN }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarSiguiente() {
+  const e = { postData: { contents: JSON.stringify({ accion: "siguiente", token: TOKEN_PERSONAL }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarEstado() {
+  const e = { postData: { contents: JSON.stringify({ accion: "estado", rut: "18.456.789-2", token: TOKEN }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarAgenda() {
+  const e = { postData: { contents: JSON.stringify({ accion: "agenda", token: TOKEN }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarRegistrar() {
+  const e = { postData: { contents: JSON.stringify({
+    accion: "registrar", token: TOKEN, rut: "18.456.789-2", nombre: "Paciente Prueba",
+    condicion: "T.E.A.", preferencias: "Poco ruido", contactoNombre: "Contacto Prueba",
+    parentesco: "Madre", telefono: "+56 9 1234 5678"
+  }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarLogin() {
+  const e = { postData: { contents: JSON.stringify({ accion: "login", rut: "18.456.789-2", token: TOKEN }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarCitas() {
+  // Cambia el RUT por uno que exista en tu Hoja 1
+  const e = { postData: { contents: JSON.stringify({ accion: "citas", rut: "18.456.789-2", token: TOKEN }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarMeson() {
+  // Requiere que el RUN esté en Pacientes
+  const e = { postData: { contents: JSON.stringify({ accion: "meson", rut: "18.456.789-2", token: TOKEN }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarSiguienteMeson() {
+  const e = { postData: { contents: JSON.stringify({ accion: "siguiente", tipo: "meson", token: TOKEN_PERSONAL }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarLectura() {
+  const e = { postData: { contents: JSON.stringify({ accion: "lectura", token: TOKEN_SENSORES, zona: ZONA_SALA, luz: 1800, sonido: 700, personas: 5, origen: "simulado" }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarSensores() {
+  const e = { postData: { contents: JSON.stringify({ accion: "sensores", token: TOKEN }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarSos() {
+  const e = { postData: { contents: JSON.stringify({ accion: "sos", token: TOKEN, rut: "18.456.789-2", zona: "Box 4" }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarSosLista() {
+  const e = { postData: { contents: JSON.stringify({ accion: "sos_lista", token: TOKEN_PERSONAL }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+function probarAgendar() {
+  // Requiere que el RUN esté en Pacientes. Cambia la fecha por un día que muestre probarAgenda
+  const e = { postData: { contents: JSON.stringify({
+    accion: "agendar", token: TOKEN, rut: "18.456.789-2",
+    centro: "CESFAM", especialidad: "Medicina General", fecha: "2026-11-10"
+  }) } };
+  Logger.log(doPost(e).getContent());
+}
+
+// SOLO PARA PRUEBAS: devuelve todas las citas a "Agendada" y borra los turnos
+function reiniciarPruebas() {
+  const sheet = abrirHoja();
+  const datos = sheet.getDataRange().getValues();
+  const c = columnas(datos[0]);
+  for (let i = 1; i < datos.length; i++) {
+    const e = datos[i][c.estado];
+    if (e === ESTADO_ESPERA || e === ESTADO_LLAMADO || e === ESTADO_ATENDIDO) {
+      sheet.getRange(i + 1, c.estado + 1).setValue(ESTADO_AGENDADA);
+      sheet.getRange(i + 1, c.turno + 1).clearContent();
+    }
+  }
+}
+
+// SOLO PARA PRUEBAS: borra todos los turnos de la pestaña Meson (deja los encabezados)
+function reiniciarMeson() {
+  const sheet = abrirLibro().getSheetByName(HOJA_MESON);
+  const ultima = sheet.getLastRow();
+  if (ultima > 1) sheet.deleteRows(2, ultima - 1);
+}
